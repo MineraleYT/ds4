@@ -1630,10 +1630,55 @@ static double g_batch_cb_created_ms;
 static double ds4_gpu_now_ms(void);
 static void ds4_gpu_queue_keepalive_start(void);
 static void ds4_gpu_queue_keepalive_stop_thread(void);
+static double g_m5p_busy, g_m5p_gap, g_m5p_prev_end;
+static unsigned long long g_m5p_cbs;
+static int g_m5p_on = -1;
+static double g_m5p_stage_busy[16];
+static unsigned long long g_m5p_stage_cbs[16];
+static int g_m5p_stage_tag;
+static int g_m5p_stage_on = -1;
+/* DS4_M5_GPU_PROFILE: sum GPU busy time and the idle gaps between command
+ * buffers; DS4_M5_STAGE_PROFILE also splits busy time by decode stage. */
+static void ds4_gpu_m5p_attach(id<MTLCommandBuffer> cb) {
+    if (g_m5p_on < 0) g_m5p_on = getenv("DS4_M5_GPU_PROFILE") != NULL;
+    if (!g_m5p_on || !cb) return;
+    const int tag = g_m5p_stage_tag & 15;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        const double s0 = c.GPUStartTime, e0 = c.GPUEndTime;
+        if (e0 > s0) { g_m5p_busy += e0 - s0; g_m5p_stage_busy[tag] += e0 - s0; }
+        g_m5p_stage_cbs[tag]++;
+        if (g_m5p_prev_end > 0 && s0 > g_m5p_prev_end) g_m5p_gap += s0 - g_m5p_prev_end;
+        if (e0 > g_m5p_prev_end) g_m5p_prev_end = e0;
+        g_m5p_cbs++;
+    }];
+}
+void ds4_gpu_m5_profile_report(void) {
+    if (g_m5p_on != 1) return;
+    fprintf(stderr, "ds4: m5 gpu profile: busy=%.1f ms idle_gaps=%.1f ms cbs=%llu\n",
+            g_m5p_busy * 1e3, g_m5p_gap * 1e3, g_m5p_cbs);
+    static const char *names[16] = {"other","router","mixer_gdp","mixer_attn","shared_exp",
+        "routed_up","moe_out","dense_ffn","head","mtp","routed_down","gdp_scan","gdp_out","mixer_write"};
+    if (g_m5p_stage_on == 1) {
+        for (int i = 0; i < 16; i++) if (g_m5p_stage_cbs[i])
+            fprintf(stderr, "ds4: m5 gpu stage %-11s %9.1f ms (%llu cbs)\n",
+                    names[i] ? names[i] : "?", g_m5p_stage_busy[i] * 1e3, g_m5p_stage_cbs[i]);
+    }
+}
+
+/* Profiling only: commit the current batch under the previous stage tag and
+ * start tagging new work as `stage`. No-op unless DS4_M5_STAGE_PROFILE is set. */
+void ds4_gpu_m5_stage(int stage) {
+    if (g_m5p_stage_on < 0) g_m5p_stage_on = getenv("DS4_M5_STAGE_PROFILE") != NULL;
+    if (g_m5p_stage_on != 1) return;
+    if (g_batch_cb) (void)ds4_gpu_flush_commands();
+    g_m5p_stage_tag = stage;
+}
+
 static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, const char *label) {
     if (!owned) return 1;
 
     const double t_commit = ds4_gpu_now_ms();
+    ds4_gpu_m5p_attach(cb);
     [cb commit];
     int ok = ds4_gpu_wait_pending_command_buffers(label);
     if (!ds4_gpu_wait_command_buffer(cb, label)) {
@@ -9749,6 +9794,7 @@ int ds4_gpu_flush_commands(void) {
     id<MTLCommandBuffer> cb = g_batch_cb;
     g_batch_cb = nil;
     g_batch_has_work = NO;
+    ds4_gpu_m5p_attach(cb);
     [cb commit];
     [g_pending_cbs addObject:cb];
     ds4_gpu_stream_expert_cache_note_batch_committed();
@@ -9788,6 +9834,21 @@ int ds4_gpu_wait_mark(void) {
         if (cb == mark) return ok;
     }
     return 0; /* mark no longer pending: caller lost track of the batch */
+}
+
+/* Commit the current batch and return it retained, for a waiter on another
+ * thread (ds4_gpu_wait_handle releases it). NULL on failure. */
+void *ds4_gpu_flush_commands_handle(void) {
+    if (!ds4_gpu_flush_commands()) return NULL;
+    id<MTLCommandBuffer> cb = [g_pending_cbs lastObject];
+    return cb ? (__bridge_retained void *)cb : NULL;
+}
+
+int ds4_gpu_wait_handle(void *h) {
+    if (!h) return 0;
+    id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)h;
+    [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted;
 }
 
 int ds4_gpu_commands_active(void) {

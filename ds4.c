@@ -65102,6 +65102,32 @@ typedef struct {
     uint64_t        ssd_misses;
     double          ssd_wait_ms;
     double          ssd_io_ms;
+    double          ssd_pread_ms;
+    uint64_t        ssd_miss_layers;
+    /* Next-layer expert prefetch (DS4_M5_SSD_PREFETCH): the router of the
+     * next MoE layer is evaluated on the CPU from a snapshot of R taken at
+     * this layer's router, and missing predicted experts are read in the
+     * background while the GPU runs this layer. */
+    bool            ssd_pf_on;
+    ds4_gpu_tensor *ssd_pf_snap;    /* [WR * E] f32 */
+    void           *ssd_pf_group;   /* dispatch_group_t */
+    bool            ssd_pf_pending;
+    uint8_t        *ssd_pf_flag;    /* [n_slots] 1 = filled by prefetch, not yet used */
+    float          *ssd_pf_x;       /* [E] */
+    float          *ssd_pf_logits;  /* [NE] */
+    uint64_t        ssd_pf_loaded;
+    uint64_t        ssd_pf_used;
+    uint64_t        ssd_pf_predicted;
+    uint64_t        ssd_pf_correct;
+    double          ssd_pf_wait_ms;
+    double          ssd_pf_cpu_ms;
+    uint32_t        ssd_pf_pred[32];
+    uint32_t        ssd_pf_topn;
+    uint32_t        ssd_pf_depth;
+    void          **ssd_pf_lgroup;  /* [n_blocks + 1] dispatch_group_t of reads per layer */
+    bool            ssd_pf_late;
+    void           *ssd_pf_snap_cb;
+    uint32_t        ssd_pf_pred_layer;
     /* Optional 2-rank Tensor Parallel (expert sharding + latent all-reduce) */
     uint32_t        tp_world;
     uint32_t        tp_rank;
@@ -66013,6 +66039,57 @@ static bool glm_layer_payload_tensor_bytes(uint32_t layer,
 /* Accelerator tensors are copied through a fixed-size CPU buffer.  We do not mmap the
  * cache file and we do not allocate a second graph-sized blob just to serialize
  * it; both would be poor fits for this very large model. */
+#if defined(DS4_HAS_MISTRAL5_GPU) && defined(__APPLE__)
+/* The Metal GDP scan keeps S per head as [j][i] (v_d x qk_d); session files
+ * keep the [i][j] layout of the CPU reference. Transpose across the boundary. */
+#define M5_GDP_STATE_COLMAJOR 1
+static void m5_gdp_state_transpose(float *dst, const float *src, bool to_file) {
+    const uint32_t H = g_ds4_m5.gdp_v_head, QK = g_ds4_m5.gdp_qk_head_dim, VD = g_ds4_m5.gdp_v_head_dim;
+    for (uint32_t h = 0; h < H; h++) {
+        const float *sh = src + (size_t)h * QK * VD;
+        float *dh = dst + (size_t)h * QK * VD;
+        for (uint32_t i = 0; i < QK; i++)
+            for (uint32_t j = 0; j < VD; j++) {
+                if (to_file) dh[(size_t)i * VD + j] = sh[(size_t)j * QK + i];
+                else         dh[(size_t)j * QK + i] = sh[(size_t)i * VD + j];
+            }
+    }
+}
+
+static int m5_gdp_state_write(FILE *fp, const ds4_gpu_tensor *t, uint64_t bytes, char *err, size_t errlen) {
+    float *a = malloc((size_t)bytes), *b = malloc((size_t)bytes);
+    int rc = 1;
+    if (a && b && ds4_gpu_tensor_read(t, 0, a, bytes)) {
+        m5_gdp_state_transpose(b, a, true);
+        rc = payload_write_bytes(fp, b, bytes, err, errlen);
+    } else {
+        payload_set_err(err, errlen, "failed to read Mistral 5 GDP state");
+    }
+    free(a); free(b);
+    return rc;
+}
+
+static int m5_gdp_state_read(FILE *fp, ds4_gpu_tensor *t, uint64_t bytes, uint64_t *remaining,
+                             char *err, size_t errlen) {
+    float *a = malloc((size_t)bytes), *b = malloc((size_t)bytes);
+    int rc = 1;
+    if (a && b) {
+        rc = payload_read_bytes(fp, a, bytes, remaining, err, errlen);
+        if (rc == 0) {
+            m5_gdp_state_transpose(b, a, false);
+            if (!ds4_gpu_tensor_write(t, 0, b, bytes)) {
+                payload_set_err(err, errlen, "failed to write Mistral 5 GDP state");
+                rc = 1;
+            }
+        }
+    } else {
+        payload_set_err(err, errlen, "out of memory for Mistral 5 GDP state");
+    }
+    free(a); free(b);
+    return rc;
+}
+#endif
+
 static int payload_write_tensor_span(FILE *fp, const ds4_gpu_tensor *tensor,
                                      uint64_t offset, uint64_t bytes,
                                      uint8_t *buf, size_t cap, char *err, size_t errlen) {
@@ -68079,7 +68156,11 @@ static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, si
             const uint64_t vh_bytes = ht * nh * v_dim * sizeof(float);
             if (gpu_ok) {
 #ifdef DS4_HAS_MISTRAL5_GPU
+#ifdef M5_GDP_STATE_COLMAJOR
+                rc = m5_gdp_state_write(fp, g->gdp_state[il], s_bytes, err, errlen);
+#else
                 rc = payload_write_tensor_span(fp, g->gdp_state[il], 0, s_bytes, buf, DS4_SESSION_IO_CHUNK, err, errlen);
+#endif
                 if (rc == 0 && ht > 0) {
                     rc = payload_write_tensor_span(fp, g->gdp_q_hist[il], 0, qh_bytes, buf, DS4_SESSION_IO_CHUNK, err, errlen);
                     if (rc == 0) rc = payload_write_tensor_span(fp, g->gdp_k_hist[il], 0, kh_bytes, buf, DS4_SESSION_IO_CHUNK, err, errlen);
@@ -68197,7 +68278,11 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
             const uint64_t vh_bytes = ht * nh * v_dim * sizeof(float);
             if (gpu_ok) {
 #ifdef DS4_HAS_MISTRAL5_GPU
+#ifdef M5_GDP_STATE_COLMAJOR
+                rc = m5_gdp_state_read(fp, g->gdp_state[il], s_bytes, remaining, err, errlen);
+#else
                 rc = payload_read_tensor_span(fp, g->gdp_state[il], 0, s_bytes, buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+#endif
                 if (rc == 0 && ht > 0) {
                     rc = payload_read_tensor_span(fp, g->gdp_q_hist[il], 0, qh_bytes, buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
                     if (rc == 0) rc = payload_read_tensor_span(fp, g->gdp_k_hist[il], 0, kh_bytes, buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
@@ -74786,14 +74871,30 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     return rc != 0;
 }
 
+static void m5_ssd_prefetch_wait_all(ds4_m5_gpu_graph *g);
+
 static void m5_graph_free(ds4_m5_gpu_graph *g) {
     if (!g) return;
+    m5_ssd_prefetch_wait_all(g);
     ds4_gpu_decode_graphs_invalidate();
     if (g->ssd_streaming && getenv("DS4_M5_PROFILE")) {
         fprintf(stderr, "ds4: m5 ssd profile: hits=%llu misses=%llu (hit_rate=%.1f%%) wait_ms=%.1f io_ms=%.1f\n",
                 (unsigned long long)g->ssd_hits, (unsigned long long)g->ssd_misses,
                 (g->ssd_hits + g->ssd_misses) ? (100.0 * (double)g->ssd_hits / (double)(g->ssd_hits + g->ssd_misses)) : 0.0,
                 g->ssd_wait_ms, g->ssd_io_ms);
+        fprintf(stderr, "ds4: m5 ssd profile: pread_ms=%.1f layers_with_miss=%llu\n",
+                g->ssd_pread_ms, (unsigned long long)g->ssd_miss_layers);
+        if (g->ssd_pf_on) {
+            fprintf(stderr, "ds4: m5 ssd prefetch: predicted=%llu correct=%llu (%.1f%%) loaded=%llu used=%llu (%.1f%%) wait_ms=%.1f cpu_ms=%.1f\n",
+                    (unsigned long long)g->ssd_pf_predicted, (unsigned long long)g->ssd_pf_correct,
+                    g->ssd_pf_predicted ? 100.0 * (double)g->ssd_pf_correct / (double)g->ssd_pf_predicted : 0.0,
+                    (unsigned long long)g->ssd_pf_loaded, (unsigned long long)g->ssd_pf_used,
+                    g->ssd_pf_loaded ? 100.0 * (double)g->ssd_pf_used / (double)g->ssd_pf_loaded : 0.0,
+                    g->ssd_pf_wait_ms, g->ssd_pf_cpu_ms);
+        }
+#ifdef __APPLE__
+        ds4_gpu_m5_profile_report();
+#endif
     }
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
         ds4_gpu_tensor_free(g->kv_k[il]);
@@ -74867,6 +74968,16 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
     free(g->ssd_stage_buf);
+    ds4_gpu_tensor_free(g->ssd_pf_snap);
+    free(g->ssd_pf_flag);
+    free(g->ssd_pf_x);
+    free(g->ssd_pf_logits);
+#ifdef __APPLE__
+    if (g->ssd_pf_group) dispatch_release((dispatch_group_t)g->ssd_pf_group);
+    for (uint32_t i = 0; g->ssd_pf_lgroup && i <= g_ds4_m5.n_blocks; i++)
+        if (g->ssd_pf_lgroup[i]) dispatch_release((dispatch_group_t)g->ssd_pf_lgroup[i]);
+    free(g->ssd_pf_lgroup);
+#endif
     memset(g, 0, sizeof(*g));
 }
 
@@ -74917,6 +75028,222 @@ typedef struct {
     uint32_t expert;
 } m5_ssd_miss_job;
 
+/* Slot flags for the prefetcher (ssd_pf_flag): */
+#define M5_PF_NONE     0u  /* not from the prefetcher, or already used */
+#define M5_PF_READY    1u  /* filled by the prefetcher, not yet used */
+#define M5_PF_INFLIGHT 2u  /* read in progress: never pick as a victim */
+#define M5_PF_FAILED   3u  /* read failed: treat as a miss */
+
+/* Wait for the prediction/bookkeeping worker (not the reads it started). */
+static void m5_ssd_prefetch_wait(ds4_m5_gpu_graph *g) {
+#ifdef __APPLE__
+    if (!g || !g->ssd_pf_pending) return;
+    const double t0 = m5_now_ms();
+    dispatch_group_wait((dispatch_group_t)g->ssd_pf_group, DISPATCH_TIME_FOREVER);
+    g->ssd_pf_wait_ms += m5_now_ms() - t0;
+    g->ssd_pf_pending = false;
+#else
+    (void)g;
+#endif
+}
+
+/* Before layer il touches the cache: the worker is done and il's reads landed. */
+static void m5_ssd_prefetch_wait_layer(ds4_m5_gpu_graph *g, uint32_t il) {
+#ifdef __APPLE__
+    if (!g || !g->ssd_pf_on) return;
+    m5_ssd_prefetch_wait(g);
+    if (il <= g_ds4_m5.n_blocks && g->ssd_pf_lgroup && g->ssd_pf_lgroup[il]) {
+        const double t0 = m5_now_ms();
+        dispatch_group_wait((dispatch_group_t)g->ssd_pf_lgroup[il], DISPATCH_TIME_FOREVER);
+        g->ssd_pf_wait_ms += m5_now_ms() - t0;
+    }
+#else
+    (void)g; (void)il;
+#endif
+}
+
+static void m5_ssd_prefetch_wait_all(ds4_m5_gpu_graph *g) {
+#ifdef __APPLE__
+    if (!g || !g->ssd_pf_on) return;
+    m5_ssd_prefetch_wait(g);
+    for (uint32_t il = 0; g->ssd_pf_lgroup && il <= g_ds4_m5.n_blocks; il++) {
+        if (g->ssd_pf_lgroup[il])
+            dispatch_group_wait((dispatch_group_t)g->ssd_pf_lgroup[il], DISPATCH_TIME_FOREVER);
+    }
+#else
+    (void)g;
+#endif
+}
+
+/* Next routed MoE layer after `il`, or UINT32_MAX. */
+static uint32_t m5_next_routed_layer(uint32_t il) {
+    for (uint32_t j = il + 1u; j < g_ds4_m5.n_blocks; j++) {
+        if (ds4_m5_is_moe(j) && !ds4_m5_is_dense_ffn(j)) return j;
+    }
+    return UINT32_MAX;
+}
+
+#ifdef __APPLE__
+/* Top-PN router prediction for layer l from the R snapshot. false if the
+ * layer's router tensors are not F32. */
+static bool m5_ssd_prefetch_predict(ds4_m5_gpu_graph *g, const ds4_model *m,
+                                    const ds4_layer_weights *l, uint32_t PN, uint32_t *idx) {
+    const uint32_t E = DS4_N_EMBD, NE = DS4_N_EXPERT;
+    const uint32_t WR = g_ds4_m5.wide_residual_count;
+    if (l->ffn_gate_inp->type != DS4_TENSOR_F32 || !l->ffn_exp_probs_b ||
+        l->ffn_exp_probs_b->type != DS4_TENSOR_F32 || WR > 8u) return false;
+    const float *R = (const float *)ds4_gpu_tensor_contents(g->ssd_pf_snap);
+    if (!R) return false;
+    const float *rd  = (const float *)(m->map + l->m5_moe_sc_read->abs_offset);
+    const float *nw  = (const float *)(m->map + l->m5_moe_sc_norm->abs_offset);
+    const float *W   = (const float *)(m->map + l->ffn_gate_inp->abs_offset);
+    const float *bia = (const float *)(m->map + l->ffn_exp_probs_b->abs_offset);
+    float sw[8];
+    for (uint32_t k = 0; k < WR; k++) sw[k] = 1.0f / (1.0f + expf(-rd[k]));
+    float *x = g->ssd_pf_x;
+    double ss = 0.0;
+    for (uint32_t d = 0; d < E; d++) {
+        float a = 0.0f;
+        for (uint32_t k = 0; k < WR; k++) a += sw[k] * R[(size_t)k * E + d];
+        x[d] = a;
+        ss += (double)a * a;
+    }
+    const float inv = 1.0f / sqrtf((float)(ss / E) + DS4_RMS_EPS);
+    for (uint32_t d = 0; d < E; d++) x[d] *= inv * nw[d];
+    float *lg = g->ssd_pf_logits;
+    const bool bias_logit = g_ds4_m5.router_bias_logit;
+    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t c) {
+        const uint32_t e0 = (uint32_t)c * (NE / 8u), e1 = (c == 7) ? NE : e0 + NE / 8u;
+        for (uint32_t e = e0; e < e1; e++) {
+            const float *wr = W + (size_t)e * E;
+            float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            for (uint32_t d = 0; d < E; d += 4) {
+                a0 += wr[d] * x[d]; a1 += wr[d + 1] * x[d + 1];
+                a2 += wr[d + 2] * x[d + 2]; a3 += wr[d + 3] * x[d + 3];
+            }
+            const float lv = (a0 + a1) + (a2 + a3);
+            lg[e] = (bias_logit ? lv : 1.0f / (1.0f + expf(-lv))) + bia[e];
+        }
+    });
+    float sc[32];
+    for (uint32_t k = 0; k < PN; k++) { idx[k] = UINT32_MAX; sc[k] = -3.4e38f; }
+    for (uint32_t e = 0; e < NE; e++) {
+        const float s = lg[e];
+        if (s <= sc[PN - 1u]) continue;
+        uint32_t ins = PN - 1u;
+        while (ins > 0u && s > sc[ins - 1u]) { sc[ins] = sc[ins - 1u]; idx[ins] = idx[ins - 1u]; ins--; }
+        sc[ins] = s; idx[ins] = e;
+    }
+    return true;
+}
+
+/* Map the predicted experts of layer il into slots and start their reads in
+ * il's group. Victims: unpinned for the current layer and not in flight. */
+static void m5_ssd_prefetch_layer(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
+                                  uint32_t il, const uint32_t *idx, uint32_t PN) {
+    const uint32_t NE = DS4_N_EXPERT;
+    int32_t *layer_map = g->ssd_layer_slot + (size_t)il * NE;
+    volatile uint8_t *flag = g->ssd_pf_flag;
+    const uint64_t pinned = g->ssd_clock;
+    uint8_t *up_ptr = (uint8_t *)ds4_gpu_tensor_contents(g->ssd_up_pool);
+    uint8_t *dn_ptr = (uint8_t *)ds4_gpu_tensor_contents(g->ssd_dn_pool);
+    if (!up_ptr || !dn_ptr) return;
+    const uint64_t up_base = l->ffn_up_exps->abs_offset, dn_base = l->ffn_down_exps->abs_offset;
+    const uint64_t up_bytes = l->ffn_up_exps->bytes / NE, dn_bytes = l->ffn_down_exps->bytes / NE;
+    const uint64_t up_stride = g->ssd_up_exp_bytes, dn_stride = g->ssd_dn_exp_bytes;
+    const int fd = g->ssd_fd;
+    dispatch_group_t grp = (dispatch_group_t)g->ssd_pf_lgroup[il];
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (uint32_t k = 0; k < PN; k++) {
+        const uint32_t e = idx[k];
+        if (e >= NE) continue;
+        if (layer_map[e] >= 0) {
+            g->ssd_slot_lru[layer_map[e]] = pinned;
+            m5_ssd_lru_touch(g, layer_map[e]);
+            continue;
+        }
+        int32_t victim = -1;
+        if (g->ssd_free_next < g->ssd_n_slots) {
+            victim = (int32_t)(g->ssd_free_next++);
+            m5_ssd_lru_insert_head(g, victim);
+        } else {
+            for (int32_t s = g->ssd_lru_tail; s >= 0; s = g->ssd_lru_prev[s]) {
+                if (g->ssd_slot_lru[s] < pinned && flag[s] != M5_PF_INFLIGHT) { victim = s; break; }
+            }
+            if (victim < 0) return;
+            m5_ssd_lru_touch(g, victim);
+        }
+        if (g->ssd_slot_key[victim] >= 0) {
+            const uint32_t old_il = (uint32_t)g->ssd_slot_key[victim] >> 16;
+            const uint32_t old_e = (uint32_t)g->ssd_slot_key[victim] & 0xffffu;
+            g->ssd_layer_slot[(size_t)old_il * NE + old_e] = -1;
+        }
+        g->ssd_slot_key[victim] = (int32_t)((il << 16) | e);
+        g->ssd_slot_lru[victim] = pinned;
+        layer_map[e] = victim;
+        flag[victim] = M5_PF_INFLIGHT;
+        g->ssd_pf_loaded++;
+        const int32_t v = victim;
+        dispatch_group_async(grp, q, ^{
+            __block volatile int bad = 0;
+            dispatch_apply(2, q, ^(size_t h) {
+                const bool ok = h
+                    ? m5_ssd_pread_exact(fd, dn_ptr + (uint64_t)v * dn_stride, dn_bytes, dn_base + (uint64_t)e * dn_bytes)
+                    : m5_ssd_pread_exact(fd, up_ptr + (uint64_t)v * up_stride, up_bytes, up_base + (uint64_t)e * up_bytes);
+                if (!ok) bad = 1;
+            });
+            flag[v] = bad ? M5_PF_FAILED : M5_PF_READY;
+        });
+    }
+}
+#endif
+
+/* Worker: predict the next `depth` routed layers after il0 from the R
+ * snapshot and start their reads. Runs after the current layer pinned its
+ * slots (pin mark == ssd_clock) with all earlier GPU expert work finished, so
+ * no victim is read by queued GPU work; the main thread touches no cache state
+ * until the next prepare, which waits for this worker first. */
+static void m5_ssd_prefetch_body(ds4_m5_gpu_graph *g, const ds4_model *m,
+                                 const ds4_weights *w, uint32_t il1) {
+#ifdef __APPLE__
+    if (g->ssd_pf_snap_cb) {
+        (void)ds4_gpu_wait_handle(g->ssd_pf_snap_cb);
+        g->ssd_pf_snap_cb = NULL;
+    }
+    const double tc0 = m5_now_ms();
+    const uint32_t PN = g->ssd_pf_topn;
+    uint32_t idx[32];
+    uint32_t il = il1;
+    for (uint32_t d = 0; d < g->ssd_pf_depth && il != UINT32_MAX; d++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        if (!m5_ssd_prefetch_predict(g, m, l, PN, idx)) break;
+        if (d == 0) {
+            g->ssd_pf_predicted += DS4_N_EXPERT_USED;
+            for (uint32_t k = 0; k < PN; k++) g->ssd_pf_pred[k] = idx[k];
+            g->ssd_pf_pred_layer = il;
+        }
+        m5_ssd_prefetch_layer(g, l, il, idx, PN);
+        il = m5_next_routed_layer(il);
+    }
+    g->ssd_pf_cpu_ms += m5_now_ms() - tc0;
+#else
+    (void)g; (void)m; (void)w; (void)il1;
+#endif
+}
+
+static void m5_ssd_prefetch_issue(ds4_m5_gpu_graph *g, const ds4_model *m,
+                                  const ds4_weights *w, uint32_t il) {
+#ifdef __APPLE__
+    g->ssd_pf_pending = true;
+    dispatch_group_async((dispatch_group_t)g->ssd_pf_group,
+                         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        m5_ssd_prefetch_body(g, m, w, il);
+    });
+#else
+    (void)g; (void)m; (void)w; (void)il;
+#endif
+}
+
 typedef struct {
     int              fd;
     uint64_t         up_base;
@@ -74956,12 +75283,25 @@ static void *m5_ssd_pread_worker(void *arg) {
 /* Populate GPU LRU expert cache slots for layer `il` given `top_idx[T*K]`,
  * then upload the slot indices into `g->ssd_slots_gpu`.
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
+#ifdef __APPLE__
+#define M5_STAGE(x) ds4_gpu_m5_stage(x)
+#else
+#define M5_STAGE(x) ((void)0)
+#endif
+
 static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
                                            uint32_t il, uint32_t T) {
+    m5_ssd_prefetch_wait_layer(g, il);
     const double t0 = m5_now_ms();
     const uint32_t K = DS4_N_EXPERT_USED;
     const uint32_t NE = DS4_N_EXPERT;
     const uint32_t total = T * K;
+    if (g->ssd_pf_on && g->ssd_pf_pred_layer == il) {
+        for (uint32_t i = 0; i < total; i++)
+            for (uint32_t k = 0; k < g->ssd_pf_topn; k++)
+                if ((uint32_t)g->ssd_top_idx_host[i] == g->ssd_pf_pred[k]) { g->ssd_pf_correct++; break; }
+        g->ssd_pf_pred_layer = UINT32_MAX;
+    }
     const uint32_t tp_low = NE / 2u;
     const uint32_t exp_first = (g->tp_world == 2u && g->tp_rank == 1u) ? tp_low : 0u;
     const uint32_t exp_end   = (g->tp_world == 2u) ? (g->tp_rank == 1u ? NE : tp_low) : NE;
@@ -74994,9 +75334,16 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             continue;
         }
         int32_t slot = layer_map[e];
+        if (slot >= 0 && g->ssd_pf_flag && g->ssd_pf_flag[slot] == M5_PF_FAILED) {
+            layer_map[e] = -1;
+            g->ssd_slot_key[slot] = -1;
+            g->ssd_pf_flag[slot] = M5_PF_NONE;
+            slot = -1;
+        }
         if (slot >= 0) {
             g->ssd_slot_lru[slot] = pin_mark;
             g->ssd_hits++;
+            if (g->ssd_pf_flag && g->ssd_pf_flag[slot]) { g->ssd_pf_flag[slot] = 0; g->ssd_pf_used++; }
             slots[i] = slot;
             continue;
         }
@@ -75007,7 +75354,8 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             m5_ssd_lru_insert_head(g, victim);
         } else {
             for (int32_t s = g->ssd_lru_tail; s >= 0; s = g->ssd_lru_prev[s]) {
-                if (g->ssd_slot_lru[s] < pin_mark) {
+                if (g->ssd_slot_lru[s] < pin_mark &&
+                    !(g->ssd_pf_flag && ((volatile uint8_t *)g->ssd_pf_flag)[s] == M5_PF_INFLIGHT)) {
                     victim = s;
                     break;
                 }
@@ -75024,6 +75372,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
 
         g->ssd_slot_key[victim] = (int32_t)((il << 16) | e);
         g->ssd_slot_lru[victim] = pin_mark;
+        if (g->ssd_pf_flag) g->ssd_pf_flag[victim] = 0;
         layer_map[e] = victim;
         g->ssd_misses++;
         slots[i] = victim;
@@ -75032,6 +75381,8 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         n_miss++;
     }
 
+    const double tp0 = m5_now_ms();
+    if (n_miss > 0) g->ssd_miss_layers++;
     if (ok && n_miss > 0) {
         const uint64_t up_base = l->ffn_up_exps->abs_offset;
         const uint64_t dn_base = l->ffn_down_exps->abs_offset;
@@ -75140,6 +75491,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         }
     }
 
+    g->ssd_pread_ms += (m5_now_ms() - tp0);
     if (misses != miss_stack) free(misses);
 
     if (ok) {
@@ -75341,6 +75693,35 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->ssd_direct_ptr   = true;
         g->ssd_stage_buf    = NULL;
         g->ssd_stage_cap    = 0;
+        {
+            const char *pf = getenv("DS4_M5_SSD_PREFETCH");
+            g->ssd_pf_on = pf && pf[0] == '1' && g->tp_world <= 1u;
+            g->ssd_pf_pred_layer = UINT32_MAX;
+            {
+                const char *tn = getenv("DS4_M5_SSD_PREFETCH_TOPN");
+                int n = tn ? atoi(tn) : (int)K;
+                if (n < (int)K) n = (int)K;
+                if (n > 32) n = 32;
+                g->ssd_pf_topn = (uint32_t)n;
+            }
+            g->ssd_pf_late = getenv("DS4_M5_SSD_PREFETCH_LATE") == NULL || getenv("DS4_M5_SSD_PREFETCH_LATE")[0] != '0';
+            if (g->ssd_pf_on) {
+                g->ssd_pf_snap   = m5_alloc_f32((uint64_t)g_ds4_m5.wide_residual_count * DS4_N_EMBD);
+                g->ssd_pf_flag   = xcalloc((size_t)g->ssd_n_slots, 1);
+                g->ssd_pf_x      = xmalloc((size_t)DS4_N_EMBD * sizeof(float));
+                g->ssd_pf_logits = xmalloc((size_t)NE * sizeof(float));
+                g->ssd_pf_group  = (void *)dispatch_group_create();
+                g->ssd_pf_lgroup = xcalloc((size_t)g_ds4_m5.n_blocks + 1u, sizeof(void *));
+                for (uint32_t i = 0; i <= g_ds4_m5.n_blocks; i++)
+                    g->ssd_pf_lgroup[i] = (void *)dispatch_group_create();
+                {
+                    const char *dv = getenv("DS4_M5_SSD_PREFETCH_DEPTH");
+                    const int dn = dv ? atoi(dv) : 1;
+                    g->ssd_pf_depth = (uint32_t)(dn < 1 ? 1 : dn > 4 ? 4 : dn);
+                }
+                if (!g->ssd_pf_snap) g->ssd_pf_on = false;
+            }
+        }
 #else
         g->ssd_direct_ptr   = false;
         g->ssd_stage_buf    = xmalloc((size_t)stage_bytes);
@@ -75559,12 +75940,14 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         const bool overlap_router = false;
 #endif
         bool router_pending = false;
+        uint32_t pf_next = UINT32_MAX;
 
         /* Shortcut-MoE reads R_in (the wide residual BEFORE the mixer).
          * Computing rx, router top_idx/top_w, and latent BEFORE the mixer
          * eliminates the full R_in tensor copy AND allows --ssd-streaming to
          * overlap parallel NVMe expert loads with the entire Mixer + Shared Expert! */
         if (is_moe) {
+            M5_STAGE(1);
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->rx, g->R, m->map, m->size,
                     l->m5_moe_sc_read->abs_offset, l->m5_moe_sc_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
             ok = ok && m5_graph_dense_mm(g->router_logits, m, l->ffn_gate_inp, g->rx, T);
@@ -75572,6 +75955,10 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                     m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K,
                     g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
             ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
+            pf_next = (g->ssd_pf_on && T == 1u && overlap_router) ? m5_next_routed_layer(il) : UINT32_MAX;
+            if (ok && pf_next != UINT32_MAX && !g->ssd_pf_late) {
+                ok = ds4_gpu_tensor_copy(g->ssd_pf_snap, 0, g->R, 0, (uint64_t)WR * E * sizeof(float)) != 0;
+            }
             if (g->ssd_streaming && ok && overlap_router) {
 #ifdef __APPLE__
                 /* Commit the router batch and keep encoding: the Mixer and
@@ -75604,6 +75991,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
 
         /* 1. Mixer */
         if (ds4_m5_has_mixer(il)) {
+            M5_STAGE(ds4_m5_is_gdp(il) ? 2 : 3);
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
                     l->m5_attn_read->abs_offset, l->attn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
             if (ds4_m5_is_gdp(il)) {
@@ -75614,6 +76002,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 ok = ok && m5_graph_dense_mm(g->beta_buf, m, l->m5_gdp_beta, g->normed, T);
                 ok = ok && m5_graph_dense_mm(g->gate_buf, m, l->m5_gdp_gate, g->normed, T);
                 const bool snap_t0 = (T == 2u && all_logits && g->mtp_h != NULL);
+                M5_STAGE(11);
                 ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->q_conv, g->gdp_q_hist[il],
                         snap_t0 ? g->mtp_snap_gdp_q_hist[il] : NULL, g->q_buf,
                         m->map, m->size, l->m5_gdp_q_conv->abs_offset, T, qk_dim, ck);
@@ -75630,7 +76019,9 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                         T, qk_h, v_h, qk_d, v_d, nh, g_ds4_m5.gdp_decay_lower_bound);
                 ok = ok && ds4_gpu_m5_gdp_gated_rms_tensor(g->normed_o, g->o_buf, g->gate_buf,
                         m->map, m->size, l->m5_gdp_o_norm->abs_offset, T, qk_h, v_dim / qk_h, DS4_RMS_EPS);
+                M5_STAGE(12);
                 ok = ok && m5_graph_dense_mm(g->u, m, l->m5_gdp_out, g->normed_o, T);
+                M5_STAGE(13);
             } else {
                 ok = ok && m5_graph_dense_mm(g->q_buf, m, l->attn_q, g->normed, T);
                 ok = ok && m5_graph_dense_mm(g->k_buf, m, l->attn_k, g->normed, T);
@@ -75661,6 +76052,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
 
         /* 2. FFN */
         if (ds4_m5_is_dense_ffn(il)) {
+            M5_STAGE(7);
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
                     l->m5_ffn_read->abs_offset, l->ffn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
             ok = ok && m5_graph_dense_mm(g->ffn_h, m, l->ffn_up, g->normed, T);
@@ -75672,6 +76064,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             /* Shared expert runs before routed experts so that in --ssd-streaming
              * mode the GPU executes Mixer + Shared Expert asynchronously while
              * the CPU runs parallel NVMe pread for any missed routed experts. */
+            M5_STAGE(4);
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
                     l->m5_ffn_read->abs_offset, l->ffn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
             ok = ok && m5_graph_dense_mm(g->ffn_h, m, l->ffn_up_shexp, g->normed, T);
@@ -75681,7 +76074,14 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
 #ifdef __APPLE__
                 /* Commit Mixer + Shared Expert command buffer asynchronously so the GPU
                  * executes them concurrently with CPU parallel NVMe expert pread! */
-                ok = ok && ds4_gpu_flush_commands() != 0;
+                if (ok && pf_next != UINT32_MAX && g->ssd_pf_late) {
+                    /* R after this layer's mixer: closer to the next layer's input. */
+                    ok = ds4_gpu_tensor_copy(g->ssd_pf_snap, 0, g->R, 0, (uint64_t)WR * E * sizeof(float)) != 0;
+                    g->ssd_pf_snap_cb = ok ? ds4_gpu_flush_commands_handle() : NULL;
+                    ok = ok && g->ssd_pf_snap_cb != NULL;
+                } else {
+                    ok = ok && ds4_gpu_flush_commands() != 0;
+                }
                 if (ok && router_pending) {
                     const double tw0 = m5_now_ms();
                     ok = ds4_gpu_wait_mark() != 0;
@@ -75695,12 +76095,22 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 (void)router_pending;
 #endif
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T);
+                M5_STAGE(5);
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                         g->ssd_slots_gpu, g->ssd_up_pool, l->ffn_up_exps->type,
                         T, g->ssd_n_slots, K, LD, FE, g_ds4_m5.sqrelu_clamp);
+                M5_STAGE(10);
                 ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
                         g->ssd_slots_gpu, g->top_w, g->ssd_dn_pool, l->ffn_down_exps->type,
                         T, g->ssd_n_slots, K, FE, LD);
+#ifdef __APPLE__
+                if (ok && pf_next != UINT32_MAX) {
+                    /* Start this layer's experts on the GPU, then predict and
+                     * prefetch the next routed layer while they run. */
+                    ok = ds4_gpu_flush_commands() != 0;
+                    if (ok) m5_ssd_prefetch_issue(g, m, w, pf_next);
+                }
+#endif
             } else if (g->tp_world == 2u) {
                 const uint32_t low = NE / 2u;
                 const uint32_t exp_first = g->tp_rank == 1u ? low : 0u;
@@ -75726,6 +76136,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             if (g->tp_world == 2u) {
                 ok = ok && m5_tp_sum_partial(g, g->routed_acc, il, T, LD);
             }
+            M5_STAGE(6);
             ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->routed_norm, g->routed_acc, m->map, m->size,
                     l->m5_moe_up_norm->abs_offset, T, LD, 0, DS4_RMS_EPS);
             ok = ok && m5_graph_dense_mm(g->u, m, l->m5_moe_up_proj, g->routed_norm, T);
@@ -75734,6 +76145,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         }
     }
 
+    if (ok && want_head) M5_STAGE(8);
     if (ok && want_head) {
         const uint32_t head_rows = all_logits ? T : 1u;
         if (all_logits) {

@@ -385,9 +385,13 @@ kernel void kernel_m5_gdp_scan(
     /* Rows i0..i0+3 of column j. Rows past qk_d stay zero: m5_load4 pads k
      * and q with zeros. */
     const uint i0 = (uint)tiisg << 2;
-    device float *Sh = S_buf + (uint64_t)h * qk_d * v_d;
+    /* Metal keeps S per head column-major, [h][j][i], so a simdgroup's
+     * column is 128 contiguous floats. Session files keep [h][i][j]. */
+    device float *Sh = S_buf + (uint64_t)h * qk_d * v_d + (uint64_t)j * qk_d;
     float4 s = float4(0.0f);
-    for (uint c = 0; c < 4u && i0 + c < qk_d; c++) s[c] = Sh[(i0 + c) * v_d + j];
+    const bool full4 = (qk_d & 3u) == 0u && i0 + 3u < qk_d;
+    if (full4) s = *(device const float4 *)(Sh + i0);
+    else for (uint c = 0; c < 4u && i0 + c < qk_d; c++) s[c] = Sh[i0 + c];
 
     for (uint t = 0; t < args.n_tokens; t++) {
         float ld = -a_exp * m5_softplus(dec_raw[(uint64_t)t * args.v_heads + h] + dt_b);
@@ -415,12 +419,14 @@ kernel void kernel_m5_gdp_scan(
         const float acc = simd_sum(dot(s, qv * qinv));
         if (tiisg == 0) o_out[(uint64_t)t * v_dim + (uint64_t)h * v_d + j] = acc;
         if (t == 0u && args.save_t0 != 0u) {
-            device float *Ssnap = S_snap_t0 + (uint64_t)h * qk_d * v_d;
-            for (uint c = 0; c < 4u && i0 + c < qk_d; c++) Ssnap[(i0 + c) * v_d + j] = s[c];
+            device float *Ssnap = S_snap_t0 + (uint64_t)h * qk_d * v_d + (uint64_t)j * qk_d;
+            if (full4) *(device float4 *)(Ssnap + i0) = s;
+            else for (uint c = 0; c < 4u && i0 + c < qk_d; c++) Ssnap[i0 + c] = s[c];
         }
     }
 
-    for (uint c = 0; c < 4u && i0 + c < qk_d; c++) Sh[(i0 + c) * v_d + j] = s[c];
+    if (full4) *(device float4 *)(Sh + i0) = s;
+    else for (uint c = 0; c < 4u && i0 + c < qk_d; c++) Sh[i0 + c] = s[c];
 }
 
 /* --- 7. Gated DeltaProduct: Mamba2 Grouped Gated RMSNorm ---------------- */

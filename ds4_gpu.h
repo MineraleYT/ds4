@@ -106,6 +106,10 @@ int ds4_gpu_commands_active(void);
 #ifdef __APPLE__
 int ds4_gpu_flush_commands_mark(void);
 int ds4_gpu_wait_mark(void);
+void ds4_gpu_m5_profile_report(void);
+void *ds4_gpu_flush_commands_handle(void);
+int ds4_gpu_wait_handle(void *h);
+void ds4_gpu_m5_stage(int stage);
 #endif
 #include "ds4_deepseek41_gpu.h"
 #ifdef __APPLE__
