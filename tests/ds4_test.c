@@ -4748,6 +4748,63 @@ static void test_metal_hc_rms_scale_project_f16_exact(void) {
     test_restore_env(disable_env, saved_disable);
 }
 
+static void test_metal_m5_expert_tile_tails(bool mxfp4, int rows) {
+    enum { T = 81, K = 2, E = 4, D = 256 };
+    const int stride = mxfp4 ? 8 * 17 : 84;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(T * K * D * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(T * K * rows * sizeof(float));
+    ds4_gpu_tensor *lists = ds4_gpu_tensor_alloc(E * T * sizeof(int32_t));
+    ds4_gpu_tensor *counts = ds4_gpu_tensor_alloc(E * sizeof(int32_t));
+    ds4_gpu_tensor *slots = ds4_gpu_tensor_alloc(T * K * sizeof(int32_t));
+    ds4_gpu_tensor *pool = ds4_gpu_tensor_alloc(E * rows * stride);
+    TEST_ASSERT(x && out && lists && counts && slots && pool);
+    if (!x || !out || !lists || !counts || !slots || !pool) goto done;
+    float *input = ds4_gpu_tensor_contents(x);
+    int32_t *list = ds4_gpu_tensor_contents(lists), *count = ds4_gpu_tensor_contents(counts);
+    int32_t *id = ds4_gpu_tensor_contents(slots);
+    uint8_t *w = ds4_gpu_tensor_contents(pool);
+    memset(count, 0, E * sizeof(*count));
+    // Groups of 5, 13, 76 and 68 routes exercise narrow tiles and partial final tiles.
+    for (int p = 0; p < T * K; p++) {
+        int e = p % K ? (p / K < 13 ? 1 : 3) : (p / K < 5 ? 0 : 2);
+        list[e * T + count[e]++] = p;
+        id[p] = E - 1 - e;
+        for (int i = 0; i < D; i++) input[p * D + i] = p + 1 + i / 32;
+    }
+    for (int i = 0; i < E * rows; i++, w += stride) {
+        if (mxfp4) {
+            for (int b = 0; b < 8; b++) {
+                w[17 * b] = 126 + i / rows;
+                memset(w + 17 * b + 1, i % 2 ? 0x21 : 0x42, 16);
+            }
+        } else {
+            for (int b = 0; b < 16; b++) w[b] = 1 + b % 2;
+            memset(w + 16, i % 2 ? 0x55 : 0xaa, 64);
+            uint16_t scales[] = {test_float_to_f16(ldexpf(1, i / rows - 2)), 0};
+            memcpy(w + 80, scales, sizeof(scales));
+        }
+    }
+    for (int up = 0; up <= 1; up++) {
+        TEST_ASSERT(ds4_gpu_m5_expert_mm_tensor(out, x, lists, counts, slots, pool,
+                    NULL, 0, 0, mxfp4 ? 39 : 10, E, E, T, K, D, rows, up, 0));
+        const float *y = ds4_gpu_tensor_contents(out);
+        for (int p = 0; p < T * K; p++) {
+            int src = up ? p / K : p;
+            for (int r = 0; r < rows; r++) {
+                float dot = (8 * src + 36) * (r % 2 ? 24 : 48) * ldexpf(1, id[p] - 1);
+                TEST_ASSERT(y[p * rows + r] == (up ? dot * dot : dot));
+            }
+        }
+    }
+done:
+    ds4_gpu_tensor_free(pool);
+    ds4_gpu_tensor_free(slots);
+    ds4_gpu_tensor_free(counts);
+    ds4_gpu_tensor_free(lists);
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(x);
+}
+
 static void test_metal_router_simd_finalize_exact(void) {
     typedef struct {
         const char *name;
@@ -5293,6 +5350,10 @@ static void test_metal_kernel_group(void) {
     test_metal_compressed_selection_causality();
     test_metal_persistent_zero_attention_mask_exact();
     test_metal_zero_prefix_prefill_mask_cache_exact();
+    for (int rows = 32; rows <= 64; rows += 32) {
+        test_metal_m5_expert_tile_tails(true, rows);
+        test_metal_m5_expert_tile_tails(false, rows);
+    }
     test_metal_hc_split_weighted_sum_norm_batch_exact();
     test_metal_output_hc_weights4_exact();
     test_metal_hc_rms_scale_project_f16_exact();
