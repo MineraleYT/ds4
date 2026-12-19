@@ -1151,7 +1151,7 @@ struct m5_mm_args {
 
 /* Multiply 32 expert rows by N routes in float. Scatter by the
  * original token and route so the reduction retains router order. */
-template<uint N>
+template<uint N, bool MXFP4>
 static inline void m5_expert_tile(
         constant m5_mm_args &a, device const float *x, device const char *w,
         device const int *list, device float *out, uint n, uint row,
@@ -1166,7 +1166,7 @@ static inline void m5_expert_tile(
         simdgroup_float8x8 acc[N / 8];
         for (uint j = 0; j < N / 8; j++) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
         for (uint b = 0; b < a.cols / 32u; b++) {
-            qwen4_mm_stage8(w, b, tid % 4, a.type, A + tid * 8);
+            qwen4_mm_stage8(w, b, tid % 4, MXFP4 ? 39u : a.type, A + tid * 8);
             for (uint j = 0; j < elements; j += 2)
                 *(threadgroup float2 *)(B + elements * tid + j) = *(device const float2 *)
                     (x + (uint64_t)src * a.cols + 32u * b + elements * (tid % threads) + j);
@@ -1194,6 +1194,7 @@ static inline void m5_expert_tile(
     }
 }
 
+template<bool MXFP4>
 kernel void kernel_m5_expert_mm(
         constant m5_mm_args &a,
         device const float *x, device const int *lists, device const int *counts,
@@ -1213,16 +1214,16 @@ kernel void kernel_m5_expert_mm(
     threadgroup float *C = B;
     // Small groups would waste most of a 32-route product. Use the
     // narrower variants for lightly used experts even in large batches.
-    if (n <= 8) m5_expert_tile<8>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
-    else if (n <= 16) m5_expert_tile<16>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
-    else m5_expert_tile<32>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
+    if (n <= 8) m5_expert_tile<8, MXFP4>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
+    else if (n <= 16) m5_expert_tile<16, MXFP4>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
+    else m5_expert_tile<32, MXFP4>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
 }
 
 /* m5_expert_tile for R expert rows per threadgroup (4 * R threads), so R
  * rows share each staged block of routes. Each output gets the same 8x8
  * multiply-accumulate sequence over K as m5_expert_tile, so results are
  * identical. The output transpose reuses A after the K loop. */
-template<uint N, uint R>
+template<uint N, uint R, bool MXFP4>
 static inline void m5_expert_tile_r(
         constant m5_mm_args &a, device const float *x, device const char *w,
         device const int *list, device float *out, uint n, uint row,
@@ -1241,7 +1242,7 @@ static inline void m5_expert_tile_r(
         simdgroup_float8x8 acc[N / 8];
         for (uint j = 0; j < N / 8; j++) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
         for (uint b = 0; b < a.cols / 32u; b++) {
-            qwen4_mm_stage8(w, b, tid % 4, a.type, A + tid * 8);
+            qwen4_mm_stage8(w, b, tid % 4, MXFP4 ? 39u : a.type, A + tid * 8);
             if (eb == 1) {
                 B[tid] = x[(uint64_t)src_b * a.cols + 32u * b + (tid % tb)];
             } else {
@@ -1280,6 +1281,7 @@ static inline void m5_expert_tile_r(
 #endif
 
 /* kernel_m5_expert_mm with 64 rows per threadgroup: 256 threads. */
+template<bool MXFP4>
 kernel void kernel_m5_expert_mm64(
         constant m5_mm_args &a,
         device const float *x, device const int *lists, device const int *counts,
@@ -1297,11 +1299,18 @@ kernel void kernel_m5_expert_mm64(
      * (routes x 64 rows) reuses the whole buffer after the K loop. */
     threadgroup float AB[64 * 32 + 64 * 32];
     threadgroup float *A = AB, *B = AB + 64 * 32;
-    if (n <= 8) m5_expert_tile_r<8, 64>(a, x, w, list, out, n, row, group, tid, sg, A, B);
-    else if (n <= 16) m5_expert_tile_r<16, 64>(a, x, w, list, out, n, row, group, tid, sg, A, B);
-    else if (n <= M5_EXPERT_N64_MIN) m5_expert_tile_r<32, 64>(a, x, w, list, out, n, row, group, tid, sg, A, B);
-    else m5_expert_tile_r<64, 64>(a, x, w, list, out, n, row, group, tid, sg, A, B);
+    if (n <= 8) m5_expert_tile_r<8, 64, MXFP4>(a, x, w, list, out, n, row, group, tid, sg, A, B);
+    else if (n <= 16) m5_expert_tile_r<16, 64, MXFP4>(a, x, w, list, out, n, row, group, tid, sg, A, B);
+    else if (n <= M5_EXPERT_N64_MIN) m5_expert_tile_r<32, 64, MXFP4>(a, x, w, list, out, n, row, group, tid, sg, A, B);
+    else m5_expert_tile_r<64, 64, MXFP4>(a, x, w, list, out, n, row, group, tid, sg, A, B);
 }
+
+typedef void (m5_expert_mm_t)(constant m5_mm_args &, device const float *, device const int *,
+        device const int *, device const int *, device const char *, device float *, uint3, ushort, ushort);
+template [[host_name("kernel_m5_expert_mm")]] kernel m5_expert_mm_t kernel_m5_expert_mm<false>;
+template [[host_name("kernel_m5_expert_mm_mxfp4")]] kernel m5_expert_mm_t kernel_m5_expert_mm<true>;
+template [[host_name("kernel_m5_expert_mm64")]] kernel m5_expert_mm_t kernel_m5_expert_mm64<false>;
+template [[host_name("kernel_m5_expert_mm64_mxfp4")]] kernel m5_expert_mm_t kernel_m5_expert_mm64<true>;
 
 struct ds4_metal_args_m5_moe_up {
     uint32_t n_tokens;
